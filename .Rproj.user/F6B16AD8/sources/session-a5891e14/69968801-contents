@@ -1,0 +1,226 @@
+library(compcodeR)
+library(tidyverse)
+library(phytools)
+library(ape)
+library(ggtree)
+library(glmmTMB)
+library(pbapply)
+
+set.seed(123)
+tree <- read.newick('Clupeoidei_genus.nwk')
+n_sample <- 10
+
+# Randomly select a subset of species (tips)
+sampled_tips <- sample(tree$tip.label, n_sample)
+tree <- keep.tip(tree, sampled_tips)
+
+species_names <- tree$tip.label
+n_species <- length(species_names)
+n_reps <- 3
+n_conditions <- 2
+
+
+cond_assign <- c(rep(1, 3), rep(2, 5), rep(1, 2))
+names(cond_assign) <- species_names
+
+# Create labels for all replicates per species
+expanded_tips <- unlist(lapply(species_names, function(sp) {
+  paste0(sp, "_rep", 1:n_reps)
+}))
+
+
+expanded_tree <- tree
+# Rename original tips as first replicate
+for (i in seq_along(species_names)) {
+  expanded_tree$tip.label[i] <- paste0(species_names[i], "_rep1")
+}
+# Add additional replicates as polytomies
+for (sp in species_names) {
+  original_tip <- paste0(sp, "_rep1")
+  for (r in 2:n_reps) {
+    new_tip_label <- paste0(sp, "_rep", r)
+    expanded_tree <- bind.tip(
+      expanded_tree,
+      tip.label = new_tip_label,
+      where = which(expanded_tree$tip.label == original_tip),
+      position = 0
+    )
+  }
+}
+
+# For each sample tip (replicate), get species and assign its condition
+sample_species <- sub("_rep.*", "", expanded_tree$tip.label)
+id.species <- factor(sample_species, levels = species_names)
+names(id.species) <- expanded_tree$tip.label
+id.condition <- cond_assign[sample_species]  # condition per species, for all reps
+names(id.condition) <- expanded_tree$tip.label
+
+samples.per.cond <- sum(id.condition == 1)
+
+phylo_sim <- generateSyntheticData(
+  dataset = "phylo_sim",
+  n.vars = 2000,
+  samples.per.cond = samples.per.cond,
+  n.diffexp = 200,
+  seqdepth = 1e7,
+  effect.size = 3,
+  fraction.upregulated = 0.5,
+  tree = expanded_tree,
+  id.species = id.species,
+  id.condition = id.condition,
+  model.process = "BM",
+  prop.var.tree = 0.9,
+  lengths.relmeans = "auto",
+  lengths.dispersions = "auto"
+)
+
+plot(expanded_tree, label.offset = 0.01)
+tiplabels(pch = 19, col = c("#D55E00", "#009E73")[id.condition])
+
+# Example: calculate Pagel's lambda for gene 1
+expr_mat <- phylo_sim@count.matrix
+norm_counts <- log2(expr_mat + 1)  # simple log norm (use TPM if available)
+
+collapsed_mat <- expr_mat %>%
+  as.data.frame() %>%
+  rownames_to_column("gene") %>%
+  pivot_longer(-gene, names_to = "sample") %>%
+  mutate(species = sub("_rep.*", "", sample)) %>%
+  group_by(gene, species) %>%
+  summarize(expr_mean = mean(value)) %>%
+  pivot_wider(names_from = species, values_from = expr_mean)
+expr_mat <- collapsed_mat %>% ungroup() %>% select(-gene) %>% as.matrix() 
+norm_counts <- log2(expr_mat + 1)  # simple log norm (use TPM if available)
+
+
+# For gene 'g', extract vector of mean expression per species:
+gene_id <- 1
+
+# Compute lambda
+lambda_est <- phylosig(tree, norm_counts[gene_id,], method = "lambda")
+print(lambda_est$lambda)
+
+phylosignal <- pbapply(norm_counts, 1, function(x) {
+  phylosig(expanded_tree, x, method = 'lambda')$lambda
+})
+
+
+corrected_counts <- matrix(NA, nrow = nrow(expr_mat), ncol = ncol(expr_mat))
+colnames(corrected_counts) <- colnames(expr_mat)
+rownames(corrected_counts) <- rownames(expr_mat)
+n_genes <- nrow(expr_mat)
+
+corrected_counts <- pbapply(expr_mat, 1, function(gene_expr) {
+  df <- data.frame(
+    expr = gene_expr,
+    species = phylo_sim@sample.annotations$id.species,
+    cond = as.factor(phylo_sim@sample.annotations$id.condition)
+  )
+  fit <- glmmTMB(expr ~ (1 | species), family = nbinom2, data = df)
+  resid(fit)
+})
+
+corrected_counts <- abs(t(corrected_counts))
+
+phylosignal_corrected <- pbapply(corrected_counts, 1, function(x) {
+  phylosig(tree, x, method = 'lambda')$lambda
+})
+
+
+##############
+### TPM10K ###
+##############
+
+# Assume your count matrix is genes x samples:
+count_matrix <- expr_mat
+
+# Extract gene lengths in base pairs; if all samples have the same, pick first column
+lengths <- phylo_sim@length.matrix[,1]
+
+# 1. Calculate reads per kilobase (RPK)
+rpk <- count_matrix / (lengths / 1000)
+
+# 2. Compute library size scaling factor for each sample
+scaling_factors <- colSums(rpk) / 1e6
+
+# 3. Calculate TPM
+TPM <- t( t(rpk) / scaling_factors )
+
+TPM <- TPM + 1
+
+tpmcorrected_counts <- matrix(NA, nrow = nrow(TPM), ncol = ncol(TPM))
+colnames(tpmcorrected_counts) <- colnames(TPM)
+rownames(tpmcorrected_counts) <- rownames(TPM)
+
+tpmcorrected_counts <- pbapply(TPM, 1, function(gene_expr) {
+  df <- data.frame(
+    expr = gene_expr,
+    species = phylo_sim@sample.annotations$id.species,
+    cond = as.factor(phylo_sim@sample.annotations$id.condition)
+  )
+  fit <- glmmTMB(expr ~ (1 | species), family = lognormal, data = df)
+  resid(fit)
+})
+
+tpmcorrected_counts <- abs(t(tpmcorrected_counts))
+
+phylosignal_tpmcorrected <- pbapply(tpmcorrected_counts, 1, function(x) {
+  phylosig(tree, x, method = 'lambda')$lambda
+})
+
+pdf('lambda_distributions.pdf', height = 8, width = 5)
+par(mfrow = c(3, 1))
+hist(phylosignal, breaks = 20, main = 'Unadjusted counts', xlab = 'Lambda', col = "#999999")
+hist(phylosignal_corrected, breaks = 20, main = 'Phylogeny adjusted\ncounts', xlab = 'Lambda', col = "#56B4E9")
+hist(phylosignal_tpmcorrected, breaks = 20, main = 'Phylogeny adjusted\nTPM', xlab = 'Lambda', col = "#E69F00")
+dev.off()
+
+
+cor_expr <- cor(expr_mat, method = "pearson")
+cor_corr <- cor(corrected_counts, method = "pearson")
+cor_tpmc <- cor(tpmcorrected_counts, method = "pearson")
+
+annotation <- data.frame(
+  Condition = as.factor(phylo_sim@sample.annotations$id.condition)
+)
+rownames(annotation) <- colnames(expr_mat) 
+
+library(pheatmap)
+pheatmap(
+  cor_tpmc,
+  annotation_col = annotation,
+  filename = 'tpm-adjusted_sample_correlation_heatmap.pdf'
+)
+
+heatmap(cor_expr, symm = T)
+heatmap(cor_corr, symm = T)
+heatmap(cor_tpmc, symm = T)
+
+
+###################
+### RF distance ###
+###################
+
+
+# Calculate sample-sample correlation matrix
+cor_mat <- cor(corrected_counts, method = "pearson")
+
+# Convert to a distance matrix (dissimilarity)
+dist_mat <- as.dist(1 - cor_mat)
+
+# Hierarchical clustering to create dendrogram
+hc_samples <- hclust(dist_mat, method = "average")  # or method = "complete", "ward.D2", etc.
+dend_samples <- as.dendrogram(hc_samples)
+
+# Plot dendrogram
+plot(dend_samples, main = "Sample Clustering Dendrogram")
+dend_phylo <- as.phylo(hc_samples)
+# Compute RF (Robinson-Foulds) distance
+rf_dist <- ape::dist.topo(expanded_tree, dend_phylo)  # Returns vector: [unweighted RF, weighted RF]
+
+cat("Robinson-Foulds distance:", rf_dist[1], "\n")
+
+par(mfrow = c(1,2))
+plot(expanded_tree, main = "Species Tree")
+plot(dend_phylo, main = "Sample Clustering Dendrogram")
+par(mfrow = c(1,1))

@@ -1,0 +1,19 @@
+library(tidyr)
+library(ggtreeExtra)
+library(ggtree)
+library(viridis)
+
+# Transpose to samples × genes
+expr_df <- as.data.frame(t(tpmcorrected_counts))  # rows: samples (tips), columns: genes
+expr_df <- log(expr_df + 1)
+expr_df$label <- rownames(expr_df)     # add tip labels (samples)
+
+
+
+selected_genes <- names(phylosignal[phylosignal >= 0.9])
+selected_genes <- sample(selected_genes, 10)
+
+
+phylo.heatmap(expanded_tree, t((norm_counts[selected_genes, ])))
+tiplabels(pch = 19, col = c("#D55E00", "#009E73")[id.condition])
+
